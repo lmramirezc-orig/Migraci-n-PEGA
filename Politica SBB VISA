@@ -1,0 +1,947 @@
+
+WITH 
+/****************************************************************************************/
+/*                                      TL BASE                                         */
+/****************************************************************************************/
+BASE_TL AS ( 
+    SELECT
+        BR_SOLIC_CVE,
+        BR_TIPO,
+        LEFT(TRIM(CAST(CTA_CVE AS STRING)), 4) AS BIN_CTA,
+        CTA_CVE,
+        BR_ORG,
+        BR_FCH_CREC_HST_PAG,
+        BR_TIP_RESPON,
+        BR_CRD_MAX,
+        BR_CVE_OBS, 
+        BR_FCH_CIERRE,
+        BR_FCH_AP,
+        BR_HST_PG,
+        BR_LIM_CRD,
+        BR_MOP,
+        BR_NOM_OTORG,
+        BR_SDO,
+        BR_CVE_OTORG,
+        BR_TIPO_BURO_CVE,
+        BR_TIP_CONT,
+        BR_TIP_CTA,
+        BR_IMP_PAG,
+        BR_NUM_PAG_VNC,
+        BR_MOP_MOR_GVE,
+        CONCAT(BR_SOLIC_CVE, BR_TIPO) AS APPLICATION_ID, 
+        DATE(PARSE_DATE("%Y%j", SUBSTR(CAST(BR_SOLIC_CVE AS STRING), 1, 7))) AS DT_FCH_SOL
+    FROM `crp-pro-dwh-semanticagold.EIL_DP_VDWH.VFAC_BR_TL`
+    WHERE BR_ORG = 200
+      AND FCH_CARGA >= '2022-01-01'
+      AND BR_FCH_ACT IS NOT NULL
+),
+
+/****************************************************************************************/
+/*                               TL FLAGS                                               */
+/****************************************************************************************/
+CONST_VAR_INT_TL AS (
+  SELECT
+      *,
+      DATE_DIFF(DT_FCH_SOL, BR_FCH_CREC_HST_PAG, MONTH) AS MESES_UPDATE_HST_PAG,
+
+      CASE 
+        WHEN BR_NOM_OTORG IN (
+          'COMUNICACIONES','SERVICIOS','ABC SERVICIOS','ADT PRIVATE','ALESTRA','AXTEL','BODESA',
+          'C A TELEFONISTAS','CABLEVISION DF','COMCEL','COORDINADORA REC','DISH','EDITORIAL',
+          'IUSACELL','JOYERIASBIZZARRO','MIXUP','MVS QRO','NEXTEL','OPTICAS DEVLYN','PEGASO',
+          'ROYAL PRESTIGE','SERV RURALES','SERVICIO MEDICO','SERVS. GRALES.','SKY TV','TELCEL CHI',
+          'TELCEL GDJ','TELCEL HER','TELCEL MER','TELCEL MTY','TELCEL PUE','TELCEL QUE','TELCELMETRO','TELMEX'
+        ) THEN 0 ELSE 1 
+      END AS CTA_VALIDA,
+
+      CASE 
+        WHEN BR_CVE_OBS != 'CC'
+         AND (BR_FCH_CIERRE = '1900-01-01' OR BR_FCH_CIERRE IS NULL)
+        THEN 1 ELSE 0 
+      END AS CTA_ACTIVA,
+
+      DATE_DIFF(DT_FCH_SOL, BR_FCH_AP, MONTH) AS MESES_BC
+  FROM BASE_TL
+),
+
+/****************************************************************************************/
+/*                               TL VARIABLES                                           */
+/****************************************************************************************/
+TL_MAX_ANT_CTAS_ABT_CALCULO AS (
+  SELECT 
+    BR_SOLIC_CVE,
+    MAX(CASE WHEN CTA_VALIDA = 1 AND CTA_ACTIVA = 1 THEN MESES_BC ELSE 0 END) 
+      AS TL_MAX_ANT_CTAS_ABT
+  FROM CONST_VAR_INT_TL
+  GROUP BY BR_SOLIC_CVE
+),
+
+SUBSELECT_HST_PG AS (
+SELECT *,
+  CASE 
+    WHEN MESES_UPDATE_HST_PAG > 6 THEN 'No valido'
+    ELSE SUBSTR(BR_HST_PG,1,6-MESES_UPDATE_HST_PAG)
+  END AS HST_PAG_6M
+FROM CONST_VAR_INT_TL
+),
+
+MAX_MORA AS (
+SELECT *,
+  CASE 
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'9') THEN 9
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'8') THEN 8
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'7') THEN 7
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'6') THEN 6
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'5') THEN 5
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'4') THEN 4
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'3') THEN 3
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'2') THEN 2
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'1') THEN 1
+    WHEN CONTAINS_SUBSTR(HST_PAG_6M,'0') THEN 0
+    ELSE 0 
+  END AS TL_MAX_MOP_HST_PAG_6M
+FROM SUBSELECT_HST_PG
+),
+
+CALCULO_BR_MOR AS (
+SELECT *,
+  CASE 
+    WHEN MESES_BC <= 6 
+    THEN GREATEST(TL_MAX_MOP_HST_PAG_6M, COALESCE(SAFE_CAST(BR_MOP AS NUMERIC),0))
+    ELSE TL_MAX_MOP_HST_PAG_6M
+  END AS TL_MAX_MOP_6M
+FROM MAX_MORA
+),
+
+TL_MAX_MOP_CTAS_REV_ABT_6M AS (
+SELECT
+  BR_SOLIC_CVE,
+  MAX(
+    CASE 
+      WHEN BR_TIP_CTA = 'R' AND CTA_VALIDA = 1 AND CTA_ACTIVA = 1
+      THEN TL_MAX_MOP_6M 
+      ELSE -9999 
+    END
+  ) AS TL_MAX_MOP_CTAS_REV_ABT_6M
+FROM CALCULO_BR_MOR
+GROUP BY BR_SOLIC_CVE
+),
+
+TMP_TRJ_LIV AS (
+SELECT *,
+  CASE 
+    WHEN BR_NOM_OTORG IN (
+      'LIVERPOOL','SUBURBIA TD','SUBURBIA VISA','LIV PREMIUM CARD',
+      'LIVAUTO','MINIPAGOS SBB','PERSONAL SBB'
+    ) THEN 1 ELSE 0 
+  END AS BR_CTA_LIV
+FROM CONST_VAR_INT_TL
+),
+
+TL_MAX_ANT_CTAS_LIV_ABT AS (
+SELECT
+  BR_SOLIC_CVE,
+  MAX(
+    CASE 
+      WHEN BR_CTA_LIV = 1 AND CTA_ACTIVA = 1
+      THEN MESES_BC 
+      ELSE -9999 
+    END
+  ) AS TL_MAX_ANT_CTAS_LIV_ABT
+FROM TMP_TRJ_LIV
+GROUP BY BR_SOLIC_CVE
+),
+
+/****************************************************************************************/
+/*                                      IQ BASE                                         */
+/****************************************************************************************/
+BASE_IQ AS (
+  SELECT 
+    BR_SOLIC_CVE,
+    BR_TIPO,
+    BR_FCH_CONS,
+    BR_NOM_OTORG,
+    COALESCE(BR_TIPO_BURO_CVE, 0) AS BR_TIPO_BURO_CVE,
+    BR_TIP_CONT,
+    DATE(PARSE_DATE("%Y%j", SUBSTR(CAST(BR_SOLIC_CVE AS STRING), 1, 7))) AS DT_FCH_SOL
+  FROM `crp-pro-dwh-semanticagold.EIL_DP_VDWH.VFAC_BR_IQ`
+  WHERE BR_ORG = 200
+    AND FCH_CARGA >= '2012-01-01'
+    AND BR_FCH_CONS IS NOT NULL
+),
+
+VAR_INT_IQ AS (
+  SELECT *,
+    DATE_DIFF(DT_FCH_SOL, BR_FCH_CONS, MONTH) AS MESES_CONSULTA, 
+    CASE 
+      WHEN BR_NOM_OTORG IN ('LIVERPOOL', 'LIV PREMIUM CARD', 'BURO DE CREDITO') 
+       AND BR_FCH_CONS >= DT_FCH_SOL 
+      THEN 1 ELSE 0 
+    END AS CONS_ACT
+  FROM BASE_IQ
+),
+
+VARS_IQ AS (
+  SELECT 
+    BR_SOLIC_CVE,
+    BR_TIPO,
+    SUM(CASE WHEN MESES_CONSULTA <= 3 AND CONS_ACT = 0 THEN 1 ELSE 0 END) AS IQ_NUM_CONS_3M,
+    SUM(CASE WHEN MESES_CONSULTA <= 3 AND CONS_ACT = 0 AND BR_TIP_CONT IN ('CC', 'CL') THEN 1 ELSE 0 END) AS IQ_NUM_CONS_REV_3M
+  FROM VAR_INT_IQ
+  GROUP BY BR_SOLIC_CVE, BR_TIPO
+),
+
+VARS_NUEVAS_IQ AS (
+  SELECT *,
+    CASE WHEN IQ_NUM_CONS_3M > 0 THEN (IQ_NUM_CONS_REV_3M / IQ_NUM_CONS_3M) * 100 ELSE 0 END AS pctInqRev3Mths
+  FROM VARS_IQ
+),
+
+/****************************************************************************************/
+/*                                      ABT FINAL                                       */
+/****************************************************************************************/
+ABT AS (
+  SELECT 
+    a.BR_SOLIC_CVE,
+    a.BR_TIPO,
+    a.BR_FCH_APE,
+    a.highestUtilOnRevTL,
+    a.netFrctTLOpnd0To23Mos,
+    a.BR_EDAD,
+    a.pctTLNeverDelqExclTelAndStu,
+    a.numRevTL,
+    a.mosSncOldestRevTLOpnd,
+    a.BR_RZN_CONS_REVOL_CONS_TOT_12M,
+    a.numTLOpnd0to11Mos,
+    a.highestUtilOnBankNatlRevTL,
+    a.netFrctRev,
+    a.TL_MAX_REV_OPN_MXDLQ12M,
+    a.maxDelq0To11Mos,
+    a.IQ_NUM_INQ_TOT_L12M,
+    a.avgMosInFileTLRptd0To2Mos,
+    a.AVG_LINE_OFFUS,
+
+    COALESCE(t1.TL_MAX_ANT_CTAS_ABT, -999) AS TL_MAX_ANT_CTAS_ABT,
+    COALESCE(t2.TL_MAX_MOP_CTAS_REV_ABT_6M, -999) AS TL_MAX_MOP_CTAS_REV_ABT_6M,
+    COALESCE(t3.TL_MAX_ANT_CTAS_LIV_ABT, -999) AS TL_MAX_ANT_CTAS_LIV_ABT,
+    COALESCE(iq.pctInqRev3Mths, -999) AS pctInqRev3Mths
+
+  FROM `crp-pro-dwh-semanticagold.MUS_PRO_DWH_SAS_TEMP.SBB_TTD_SCORING_VARS` a
+
+  LEFT JOIN TL_MAX_ANT_CTAS_ABT_CALCULO t1
+    ON a.BR_SOLIC_CVE = t1.BR_SOLIC_CVE
+
+  LEFT JOIN TL_MAX_MOP_CTAS_REV_ABT_6M t2
+    ON a.BR_SOLIC_CVE = t2.BR_SOLIC_CVE
+
+  LEFT JOIN TL_MAX_ANT_CTAS_LIV_ABT t3
+    ON a.BR_SOLIC_CVE = t3.BR_SOLIC_CVE
+
+  LEFT JOIN VARS_NUEVAS_IQ iq
+    ON a.BR_SOLIC_CVE = iq.BR_SOLIC_CVE
+   AND a.BR_TIPO = iq.BR_TIPO
+),
+
+BURO_CREDITO_TL AS (
+    SELECT 
+        BR_SOLIC_CVE,
+        -- Flags EPL y SBB
+        CASE 
+            WHEN BR_NOM_OTORG IN ('LIVERPOOL','SUBURBIA TD','SUBURBIA VISA','LIV PREMIUM CARD') THEN 1 
+            ELSE 0 
+        END AS BR_CTA_EPL,
+        CASE 
+            WHEN BR_NOM_OTORG IN ('SUBURBIA TD','SUBURBIA VISA') THEN 1 
+            ELSE 0 
+        END AS BR_CTA_SBB,
+        -- Cálculo de línea de crédito
+        CASE 
+            WHEN BR_LIM_CRD > 0 THEN BR_LIM_CRD
+            WHEN BR_CRD_MAX > 0 THEN BR_CRD_MAX
+            WHEN BR_SDO > 0 THEN BR_SDO
+            ELSE NULL 
+        END AS LINEA
+    FROM `crp-pro-dwh-semanticagold.EIL_DP_VDWH.VFAC_BR_TL`
+    WHERE 
+        BR_ORG = 200
+        AND FCH_CARGA >= '2024-01-01'
+        AND BR_FCH_ACT IS NOT NULL
+),
+
+LC_ONUS_CALC AS (
+    SELECT
+        BR_SOLIC_CVE,
+        AVG(CASE WHEN BR_CTA_EPL = 1 THEN LINEA END) AS LC_ONUS,
+        AVG(CASE WHEN BR_CTA_SBB = 1 THEN LINEA END) AS LC_ONUS_SBB,
+        SUM(CASE WHEN BR_CTA_EPL = 1 THEN LINEA ELSE 0 END) AS LC_ONUS_TOT
+    FROM BURO_CREDITO_TL          
+    GROUP BY BR_SOLIC_CVE
+),
+
+
+TRJ_UNICO AS (
+  SELECT TRJ_NUM,
+         CTA_CVE,
+         ROW_NUMBER() OVER (PARTITION BY TRJ_NUM ORDER BY CTA_CVE DESC) AS rn
+  FROM `crp-pro-dwh-semanticagold.EIL_DP_VDWH.VDIM_CTA_TRJ`
+  WHERE TRJ_NUM IS NOT NULL
+),
+
+SCORE AS (
+  SELECT 
+    a.TRJ_NUM,
+    b.SCORE_FINAL,
+    b.FECHA_OBS AS FCH_OBS,
+    b.FLG_MDL
+  FROM TRJ_UNICO a
+  LEFT JOIN `crp-sdx-cx-mlearning.BHS_SBBTD_2025.BHS_SBBTD_072025` b
+    ON a.CTA_CVE = b.CTA_CVE
+  WHERE a.rn = 1
+    AND b.SCORE_FINAL > 0
+),
+
+SCORING_VARS AS (
+  SELECT
+      a.CTA_CVE,
+      a.BR_SOLIC_CVE,
+      a.BR_TIPO,
+      COALESCE(a.PTI, -999) AS PTI,
+      a.BR_REGLA_DES,
+      a.BR_TDA_CVE,
+      a.BR_ING_TOT,
+      a.BR_TASA_CVE,
+      a.DT_FCH_SOL,
+      a.SegmentoScore,
+
+      f.LC_ONUS,
+      f.LC_ONUS_SBB,
+      f.LC_ONUS_TOT,
+
+      COALESCE(a.CTA_MISC_CR_SCORE_TD, -999) AS CTA_MISC_CR_SCORE_TD,
+      DATE_TRUNC(a.DT_FCH_SOL, MONTH) AS MES,
+      c.BR_FCH_APE,
+      c.AVG_LINE_OFFUS,
+      c.highestUtilOnRevTL,
+      c.netFrctTLOpnd0To23Mos,
+      c.BR_EDAD,
+      c.pctTLNeverDelqExclTelAndStu,
+      c.numRevTL,
+      c.mosSncOldestRevTLOpnd,
+      c.BR_RZN_CONS_REVOL_CONS_TOT_12M,
+      c.numTLOpnd0to11Mos,
+      c.highestUtilOnBankNatlRevTL,
+      c.netFrctRev,
+      c.TL_MAX_REV_OPN_MXDLQ12M,
+      c.maxDelq0To11Mos,
+      c.IQ_NUM_INQ_TOT_L12M,
+      c.avgMosInFileTLRptd0To2Mos,
+      c.TL_MAX_ANT_CTAS_ABT,
+      c.TL_MAX_MOP_CTAS_REV_ABT_6M,
+      c.TL_MAX_ANT_CTAS_LIV_ABT,
+      c.pctInqRev3Mths,
+
+      DATE_TRUNC(DATE_ADD(a.DT_FCH_SOL, INTERVAL -1 MONTH), MONTH) AS FCH_OBS,
+      COALESCE(g.SCORE_FINAL,-999) AS BH_SCORE,
+      g.FLG_MDL,
+
+      CASE 
+        WHEN a.SegmentoScore = 13 THEN 'Puro'
+        WHEN a.SegmentoScore = 16 AND COALESCE(c.numRevTL, -999) <= 1 THEN 'TD Only'
+        WHEN a.SegmentoScore = 16 AND c.numRevTL > 1 AND a.BR_EDAD < 45 THEN 'TD+OffUs&EdadLT45'
+        WHEN a.SegmentoScore = 16 AND c.numRevTL > 1 AND a.BR_EDAD >= 45 THEN 'TD+OffUs&EdadGE45'
+        WHEN a.BR_HIT_DES = 'X-SELL' THEN 'X-Sell'
+        ELSE 'Sin Hit' 
+      END AS Segmento
+
+  FROM crp-pro-dwh-semanticagold.EIL_DP_VMASTER.VFAC_NEGFIN_SOLICITUDES a
+  LEFT JOIN ABT b
+    ON a.BR_SOLIC_CVE = B.BR_SOLIC_CVE 
+   AND a.BR_TIPO = B.BR_TIPO
+
+  LEFT JOIN ABT c
+    ON a.BR_SOLIC_CVE = c.BR_SOLIC_CVE 
+   AND a.BR_TIPO = c.BR_TIPO
+
+  LEFT JOIN LC_ONUS_CALC f
+    ON a.BR_SOLIC_CVE = f.BR_SOLIC_CVE
+
+  LEFT JOIN SCORE g
+    ON a.TL_CTA_SBB_TD = g.TRJ_NUM 
+   AND DATE_TRUNC(DATE_ADD(a.DT_FCH_SOL, INTERVAL -1 MONTH), MONTH) = g.FCH_OBS
+
+  WHERE a.BR_TIPO IN (1030, 1031)
+    AND a.DT_FCH_SOL >= '2024-01-01'
+),
+
+-- =====================================================
+-- 3. SCORE
+-- =====================================================
+Segmentos AS (
+SELECT
+      *,
+    (
+      SELECT 
+    CASE
+      WHEN SEGMENTO = 'TD Only' THEN (
+        SELECT
+              SCR_netFrctTLOpnd0To23Mos
+            + SCR_highestUtilOnRevTL
+            + SCR_BR_EDAD
+            + SCR_pctTLNeverDelqExclTelAndStu
+            + SCR_numRevTL
+            + SCR_TL_MAX_ANT_CTAS_ABT
+            + SCR_pctInqRev3Mths
+        FROM (
+          SELECT
+
+            CASE 
+              WHEN netFrctTLOpnd0To23Mos IN (-99776,-9999,-99752,-99784) THEN 39
+              WHEN netFrctTLOpnd0To23Mos = -99792 THEN 60
+              WHEN netFrctTLOpnd0To23Mos < 50 THEN 53
+              WHEN netFrctTLOpnd0To23Mos < 70 THEN 46
+              ELSE 25
+            END AS SCR_netFrctTLOpnd0To23Mos,
+
+            CASE 
+              WHEN highestUtilOnRevTL IN (-9999,-99752,-99784) THEN 35
+              WHEN highestUtilOnRevTL = -99792 THEN 25
+              WHEN highestUtilOnRevTL < 60 THEN 40
+              ELSE 38
+            END AS SCR_highestUtilOnRevTL,
+
+            CASE 
+              WHEN BR_EDAD = -9999 THEN 34
+              WHEN BR_EDAD < 30 THEN 25
+              WHEN BR_EDAD < 35 THEN 35
+              WHEN BR_EDAD < 40 THEN 38
+              WHEN BR_EDAD < 50 THEN 40
+              ELSE 44
+            END AS SCR_BR_EDAD,
+
+            CASE 
+              WHEN pctTLNeverDelqExclTelAndStu IN (-9999,-99792) THEN 32
+              WHEN pctTLNeverDelqExclTelAndStu < 60 THEN 24
+              WHEN pctTLNeverDelqExclTelAndStu < 80 THEN 30
+              ELSE 41
+            END AS SCR_pctTLNeverDelqExclTelAndStu,
+
+            CASE 
+              WHEN numRevTL = -9999 THEN 35
+              WHEN numRevTL < 1 THEN 25
+              WHEN numRevTL < 4 THEN 36
+              ELSE 40
+            END AS SCR_numRevTL,
+
+            CASE 
+              WHEN TL_MAX_ANT_CTAS_ABT = -9999 THEN 32
+              WHEN TL_MAX_ANT_CTAS_ABT < 12 THEN 24
+              WHEN TL_MAX_ANT_CTAS_ABT < 36 THEN 27
+              WHEN TL_MAX_ANT_CTAS_ABT < 60 THEN 36
+              ELSE 39
+            END AS SCR_TL_MAX_ANT_CTAS_ABT,
+
+            CASE 
+              WHEN pctInqRev3Mths = -9999 THEN 31
+              WHEN pctInqRev3Mths < 20 THEN 24
+              ELSE 35
+            END AS SCR_pctInqRev3Mths
+
+        )
+      )
+
+      WHEN SEGMENTO = 'TD+OffUs&EdadLT45' THEN (
+        SELECT
+              SCR_pctTLNeverDelqExclTelAndStu
+            + SCR_TL_MAX_MOP_CTAS_REV_ABT_6M
+            + SCR_mosSncOldestRevTLOpnd
+            + SCR_BR_RZN_CONS_REVOL_CONS_TOT_12M
+            + SCR_highestUtilOnRevTL
+            + SCR_netFrctTLOpnd0To23Mos
+            + SCR_numTLOpnd0to11Mos
+            + SCR_highestUtilOnBankNatlRevTL
+        FROM (
+          SELECT
+
+            CASE
+              WHEN pctTLNeverDelqExclTelAndStu IN (-9999,-99792) THEN 30
+              WHEN pctTLNeverDelqExclTelAndStu < 40 THEN 9
+              WHEN pctTLNeverDelqExclTelAndStu < 60 THEN 22
+              WHEN pctTLNeverDelqExclTelAndStu < 80 THEN 29
+              ELSE 38
+            END AS SCR_pctTLNeverDelqExclTelAndStu,
+
+            CASE
+              WHEN TL_MAX_MOP_CTAS_REV_ABT_6M = -9999 THEN 30
+              WHEN TL_MAX_MOP_CTAS_REV_ABT_6M < 2 THEN 37
+              WHEN TL_MAX_MOP_CTAS_REV_ABT_6M < 3 THEN 22
+              ELSE 17
+            END AS SCR_TL_MAX_MOP_CTAS_REV_ABT_6M,
+
+            CASE
+              WHEN mosSncOldestRevTLOpnd IN (-99784,-99792,-9999) THEN 30
+              WHEN mosSncOldestRevTLOpnd < 36 THEN 22
+              WHEN mosSncOldestRevTLOpnd < 48 THEN 28
+              WHEN mosSncOldestRevTLOpnd < 60 THEN 34
+              WHEN mosSncOldestRevTLOpnd < 120 THEN 38
+              ELSE 41
+            END AS SCR_mosSncOldestRevTLOpnd,
+
+            CASE
+              WHEN BR_RZN_CONS_REVOL_CONS_TOT_12M = -9999 THEN 30
+              WHEN BR_RZN_CONS_REVOL_CONS_TOT_12M < 0.3 THEN 15
+              WHEN BR_RZN_CONS_REVOL_CONS_TOT_12M < 0.5 THEN 24
+              WHEN BR_RZN_CONS_REVOL_CONS_TOT_12M < 0.8 THEN 33
+              ELSE 36
+            END AS SCR_BR_RZN_CONS_REVOL_CONS_TOT_12M,
+
+            CASE
+              WHEN highestUtilOnRevTL IN (-99752,-99792,-9999,-99784) THEN 30
+              WHEN highestUtilOnRevTL < 50 THEN 39
+              WHEN highestUtilOnRevTL < 90 THEN 34
+              ELSE 23
+            END AS SCR_highestUtilOnRevTL,
+
+            CASE
+              WHEN netFrctTLOpnd0To23Mos IN (-9999,-99776,-99752,-99784) THEN 30
+              WHEN netFrctTLOpnd0To23Mos = -99792 THEN 40
+              WHEN netFrctTLOpnd0To23Mos < 30 THEN 35
+              WHEN netFrctTLOpnd0To23Mos < 60 THEN 33
+              WHEN netFrctTLOpnd0To23Mos < 80 THEN 28
+              ELSE 21
+            END AS SCR_netFrctTLOpnd0To23Mos,
+
+            CASE
+              WHEN numTLOpnd0to11Mos = -9999 THEN 30
+              WHEN numTLOpnd0to11Mos < 2 THEN 36
+              WHEN numTLOpnd0to11Mos < 4 THEN 27
+              ELSE 21
+            END AS SCR_numTLOpnd0to11Mos,
+
+            CASE 
+              WHEN highestUtilOnBankNatlRevTL IN (-99752,-9999,-99784,-99792) THEN 30
+              WHEN highestUtilOnBankNatlRevTL < 50 THEN 37
+              WHEN highestUtilOnBankNatlRevTL < 70 THEN 32
+              WHEN highestUtilOnBankNatlRevTL < 90 THEN 28
+              ELSE 26
+            END AS SCR_highestUtilOnBankNatlRevTL
+
+        )
+      )
+
+      WHEN SEGMENTO = 'TD+OffUs&EdadGE45' THEN (
+        SELECT
+              SCR_TL_MAX_REV_OPN_MXDLQ12M
+            + SCR_netFrctRev
+            + SCR_avgMosInFileTLRptd0To2Mos
+            + SCR_pctTLNeverDelqExclTelAndStu
+            + SCR_IQ_NUM_INQ_TOT_L12M
+            + SCR_TL_MAX_ANT_CTAS_LIV_ABT
+            + SCR_maxDelq0To11Mos
+        FROM (
+          SELECT
+
+            CASE
+              WHEN TL_MAX_REV_OPN_MXDLQ12M IN (-9999,-999) THEN 45
+              WHEN TL_MAX_REV_OPN_MXDLQ12M < 2 THEN 54
+              WHEN TL_MAX_REV_OPN_MXDLQ12M < 4 THEN 40
+              ELSE 25
+            END AS SCR_TL_MAX_REV_OPN_MXDLQ12M,
+
+            CASE
+              WHEN netFrctRev IN (-99776,-99752,-99792,-9999,-99784) THEN 39
+              WHEN netFrctRev < 20 THEN 52
+              WHEN netFrctRev < 40 THEN 48
+              WHEN netFrctRev < 70 THEN 34
+              ELSE 26
+            END AS SCR_netFrctRev,
+
+            CASE
+              WHEN avgMosInFileTLRptd0To2Mos IN (-99784,-9999,-99792) THEN 36
+              WHEN avgMosInFileTLRptd0To2Mos < 20 THEN 26
+              WHEN avgMosInFileTLRptd0To2Mos < 40 THEN 32
+              WHEN avgMosInFileTLRptd0To2Mos < 70 THEN 43
+              ELSE 46
+            END AS SCR_avgMosInFileTLRptd0To2Mos,
+
+            CASE
+              WHEN pctTLNeverDelqExclTelAndStu IN (-9999,-99792) THEN 38
+              WHEN pctTLNeverDelqExclTelAndStu < 50 THEN 26
+              WHEN pctTLNeverDelqExclTelAndStu < 80 THEN 34
+              WHEN pctTLNeverDelqExclTelAndStu < 100 THEN 43
+              ELSE 50
+            END AS SCR_pctTLNeverDelqExclTelAndStu,
+
+            CASE
+              WHEN IQ_NUM_INQ_TOT_L12M = -9999 THEN 34
+              WHEN IQ_NUM_INQ_TOT_L12M < 2 THEN 43
+              WHEN IQ_NUM_INQ_TOT_L12M < 4 THEN 39
+              WHEN IQ_NUM_INQ_TOT_L12M < 9 THEN 31
+              ELSE 26
+            END AS SCR_IQ_NUM_INQ_TOT_L12M,
+
+            CASE
+              WHEN TL_MAX_ANT_CTAS_LIV_ABT = -9999 THEN 30
+              WHEN TL_MAX_ANT_CTAS_LIV_ABT < 24 THEN 25
+              WHEN TL_MAX_ANT_CTAS_LIV_ABT < 48 THEN 32
+              WHEN TL_MAX_ANT_CTAS_LIV_ABT < 60 THEN 34
+              ELSE 41
+            END AS SCR_TL_MAX_ANT_CTAS_LIV_ABT,
+
+            CASE
+              WHEN maxDelq0To11Mos IN (-9999,-99792) THEN 30
+              WHEN maxDelq0To11Mos < 2 THEN 26
+              WHEN maxDelq0To11Mos < 8 THEN 29
+              ELSE 35
+            END AS SCR_maxDelq0To11Mos
+
+        )
+      )
+
+      END
+    ) AS SCORE
+FROM SCORING_VARS 
+),
+
+NIVELES_RIESGO AS (
+  SELECT *,
+        CASE
+          WHEN Segmento = 'Puro' AND SCORE BETWEEN 0   AND 236 THEN 5
+          WHEN Segmento = 'Puro' AND SCORE BETWEEN 237 AND 254 THEN 4
+          WHEN Segmento = 'Puro' AND SCORE BETWEEN 255 AND 268 THEN 3
+          WHEN Segmento = 'Puro' AND SCORE BETWEEN 269 AND 285 THEN 2
+          WHEN Segmento = 'Puro' AND SCORE >= 286              THEN 1
+
+          WHEN Segmento = 'TD+OffUs&EdadLT45' AND SCORE BETWEEN 0   AND 246 THEN 5
+          WHEN Segmento = 'TD+OffUs&EdadLT45' AND SCORE BETWEEN 247 AND 259 THEN 4
+          WHEN Segmento = 'TD+OffUs&EdadLT45' AND SCORE BETWEEN 260 AND 265 THEN 3
+          WHEN Segmento = 'TD+OffUs&EdadLT45' AND SCORE BETWEEN 266 AND 287 THEN 2
+          WHEN Segmento = 'TD+OffUs&EdadLT45' AND SCORE >= 288              THEN 1
+
+          WHEN Segmento = 'TD+OffUs&EdadGE45' AND SCORE BETWEEN 0   AND 248 THEN 5
+          WHEN Segmento = 'TD+OffUs&EdadGE45' AND SCORE BETWEEN 249 AND 266 THEN 4
+          WHEN Segmento = 'TD+OffUs&EdadGE45' AND SCORE BETWEEN 267 AND 280 THEN 3
+          WHEN Segmento = 'TD+OffUs&EdadGE45' AND SCORE BETWEEN 281 AND 294 THEN 2
+          WHEN Segmento = 'TD+OffUs&EdadGE45' AND SCORE >= 295              THEN 1
+
+          WHEN Segmento = 'TD Only' AND SCORE BETWEEN 0   AND 236 THEN 5
+          WHEN Segmento = 'TD Only' AND SCORE BETWEEN 237 AND 254 THEN 4
+          WHEN Segmento = 'TD Only' AND SCORE BETWEEN 255 AND 268 THEN 3
+          WHEN Segmento = 'TD Only' AND SCORE BETWEEN 269 AND 285 THEN 2
+          WHEN Segmento = 'TD Only' AND SCORE >= 286              THEN 1
+        END AS RISK_LEVEL_ORG,
+        
+        CASE
+          WHEN BH_SCORE BETWEEN 0   AND 455 THEN 5
+          WHEN BH_SCORE BETWEEN 456 AND 525 THEN 4
+          WHEN BH_SCORE BETWEEN 526 AND 603 THEN 3
+          WHEN BH_SCORE BETWEEN 604 AND 661 THEN 2
+          WHEN BH_SCORE >= 662              THEN 1
+        END AS RISK_LEVEL_BH_NW,
+        CASE
+          WHEN CTA_MISC_CR_SCORE_TD BETWEEN 0   AND 455 THEN 5
+          WHEN CTA_MISC_CR_SCORE_TD BETWEEN 456 AND 525 THEN 4
+          WHEN CTA_MISC_CR_SCORE_TD BETWEEN 526 AND 603 THEN 3
+          WHEN CTA_MISC_CR_SCORE_TD BETWEEN 604 AND 661 THEN 2
+          WHEN CTA_MISC_CR_SCORE_TD >= 662              THEN 1
+        END AS RISK_LEVEL_BH_ACT,
+  FROM Segmentos
+),
+
+KO_PTI AS (
+  SELECT *,
+    CASE
+      WHEN RISK_LEVEL_ORG = 5 THEN 0.75
+      WHEN RISK_LEVEL_ORG = 4 THEN 1.00
+      WHEN RISK_LEVEL_ORG = 3 THEN 1.25
+      WHEN RISK_LEVEL_ORG = 2 THEN 1.50
+      WHEN RISK_LEVEL_ORG = 1 THEN 1.50
+    ELSE 0
+    END AS MAX_PTI
+  FROM NIVELES_RIESGO
+),
+
+CORTES AS (
+  SELECT *,
+    CASE Segmento
+      WHEN 'TD+OffUs&EdadLT45' THEN
+        CASE 
+          WHEN BH_SCORE >= 662 AND SCORE >= 236 THEN 1
+          WHEN BH_SCORE >= 604 AND SCORE >= 236 THEN 1
+          WHEN BH_SCORE >= 526 AND SCORE >= 239 THEN 1
+          WHEN BH_SCORE >= 456 AND SCORE >= 239 THEN 1
+          ELSE 0
+        END
+      WHEN 'TD+OffUs&EdadGE45' THEN
+        CASE 
+          WHEN BH_SCORE >= 662 AND SCORE >= 240 THEN 1
+          WHEN BH_SCORE >= 604 AND SCORE >= 249 THEN 1
+          WHEN BH_SCORE >= 526 AND SCORE >= 264 THEN 1
+          WHEN BH_SCORE >= 456 AND SCORE >= 290 THEN 1
+          ELSE 0
+        END
+      WHEN 'Puro' THEN 
+        CASE 
+          WHEN SCORE >= 256 THEN 1 
+          ELSE 0 
+        END
+      WHEN 'TD Only' THEN
+        CASE 
+          WHEN BH_SCORE >= 662 AND SCORE >= 237 THEN 1
+          WHEN BH_SCORE >= 604 AND SCORE >= 241 THEN 1
+          WHEN BH_SCORE >= 526 AND SCORE >= 247 THEN 1
+          WHEN BH_SCORE >= 456 AND SCORE >= 255 THEN 1
+          ELSE 0
+        END
+      ELSE 0
+    END AS MismaAprobacion,
+
+    -- Lista de reglas a apagar
+    CASE 
+      WHEN BR_REGLA_DES IN (
+        'RL_EDAD24SBBDEPHIT',
+        'RL_PTISBBVISAPURO2021',
+        'RL_CONSULTAS12M',
+        'RL_SBBVISA_TL_MIN_ANT_CTAS_REV_ABT',
+        'RL_BEHAVIORSCORESBBVISA',
+        'RL_TL_NUM_CTAS_REV_ABT',
+        'RL_PTISBBVISADOBLE2021',
+        'RL_SCOREINSUFICIENTE',
+        'RL_CONSULTAS12MSBBVISAPURO'
+      ) THEN 
+        CASE 
+          WHEN PTI > MAX_PTI THEN 0 
+          ELSE 1 
+        END
+      ELSE 0
+    END AS SWAP_IN,
+
+    CASE 
+      WHEN CTA_CVE > 0 AND PTI > MAX_PTI THEN 1 
+      ELSE 0 
+    END AS SWAP_OUT
+
+  FROM KO_PTI
+),
+
+TASAS AS (
+  SELECT *,
+    CASE
+      -- Segmento = 'Puro'
+      WHEN Segmento = 'Puro' AND RISK_LEVEL_ORG = 5 THEN 4
+      WHEN Segmento = 'Puro' AND RISK_LEVEL_ORG = 4 THEN 4
+      WHEN Segmento = 'Puro' AND RISK_LEVEL_ORG = 3 THEN 4
+      WHEN Segmento = 'Puro' AND RISK_LEVEL_ORG = 2 THEN 3
+      WHEN Segmento = 'Puro' AND RISK_LEVEL_ORG = 1 THEN 0
+
+      -- BH = 1. Muy bajo
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 1 THEN 0
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 2 THEN 0
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 3 THEN 3
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 4 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 5 THEN 4
+
+      -- BH = 2. Bajo
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 1 THEN 0
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 2 THEN 3
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 3 THEN 3
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 4 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 5 THEN 4
+
+      -- BH = 3. Medio
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 1 THEN 3
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 2 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 3 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 4 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 5 THEN 4
+
+      -- BH = 4. Alto
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 1 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 2 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 3 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 4 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 5 THEN 4
+
+      -- BH = 5. Muy alto
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 1 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 2 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 3 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 4 THEN 4
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 5 THEN 4
+
+      ELSE 0
+    END AS DISTR_TASA,
+    
+    CASE WHEN CTA_CVE > 0 AND SWAP_OUT = 0 and MismaAprobacion = 1 THEN 1 ELSE 0 END AS FLG_REJ,
+    CASE WHEN SWAP_IN = 1 AND MismaAprobacion = 1 THEN 1 ELSE 0 END AS FLG_ACCEP,
+  FROM CORTES
+),
+
+MATRIZ_ASIGNACION_v2 AS (
+  SELECT
+    *,
+
+    CASE 
+      WHEN RISK_LEVEL_ORG = 5 THEN 1.30
+      WHEN RISK_LEVEL_ORG = 4 THEN 1.40
+      WHEN RISK_LEVEL_ORG = 3 THEN 1.50
+      WHEN RISK_LEVEL_ORG = 2 THEN 1.60
+      WHEN RISK_LEVEL_ORG = 1 THEN 1.70
+    END AS FACTOR_LC_Puro,
+
+    -- LCMAX
+    CASE 
+      WHEN RISK_LEVEL_ORG = 1 THEN 75000
+      WHEN RISK_LEVEL_ORG = 2 THEN 75000
+      WHEN RISK_LEVEL_ORG = 3 THEN 75000
+      WHEN RISK_LEVEL_ORG = 4 THEN 75000
+      WHEN RISK_LEVEL_ORG = 5 THEN 75000
+    END AS LCMAX_Puro,
+
+    -- FACTOR 
+    CASE 
+      WHEN RISK_LEVEL_ORG = 1 THEN 1.5
+      WHEN RISK_LEVEL_ORG = 2 THEN 1.4
+      WHEN RISK_LEVEL_ORG = 3 THEN 1.2
+      WHEN RISK_LEVEL_ORG = 4 THEN 1.0
+      WHEN RISK_LEVEL_ORG = 5 THEN 1.0
+    END AS FACTOR_Puro,
+
+    CASE
+      -- BH_NW = 1. Muy bajo
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 1 THEN 1.70
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 2 THEN 1.70
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 3 THEN 1.50
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 4 THEN 1.40
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 5 THEN 1.30
+
+      -- BH_NW = 2. Bajo
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 1 THEN 1.70
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 2 THEN 1.50
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 3 THEN 1.40
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 4 THEN 1.30
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 5 THEN 1.20
+
+      -- BH_NW = 3. Medio
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 1 THEN 1.50
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 2 THEN 1.40
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 3 THEN 1.30
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 4 THEN 1.20
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 5 THEN 1.00
+
+      -- BH_NW = 4. Alto
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 1 THEN 1.40
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 2 THEN 1.30
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 3 THEN 1.20
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 4 THEN 1.00
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 5 THEN 1.00
+
+      -- BH_NW = 5. Muy alto
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 1 THEN 1.30
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 2 THEN 1.20
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 3 THEN 1.00
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 4 THEN 1.00
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 5 THEN 1.00
+
+      ELSE 0
+    END AS FACTOR_LC_ONUS,
+
+    CASE
+      -- BH_NW = 1. Muy bajo
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 1 THEN 10.00
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 2 THEN 10.00
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 3 THEN 9.00
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 4 THEN 8.00
+      WHEN RISK_LEVEL_BH_NW  = 1 AND RISK_LEVEL_ORG = 5 THEN 7.00
+
+      -- BH_NW = 2. Bajo
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 1 THEN 10.00
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 2 THEN 9.00
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 3 THEN 8.00
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 4 THEN 7.00
+      WHEN RISK_LEVEL_BH_NW  = 2 AND RISK_LEVEL_ORG = 5 THEN 6.00
+
+      -- BH_NW = 3. Medio
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 1 THEN 9.00
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 2 THEN 8.00
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 3 THEN 7.00
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 4 THEN 6.00
+      WHEN RISK_LEVEL_BH_NW  = 3 AND RISK_LEVEL_ORG = 5 THEN 5.00
+
+      -- BH_NW = 4. Alto
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 1 THEN 8.00
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 2 THEN 7.00
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 3 THEN 6.00
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 4 THEN 5.00
+      WHEN RISK_LEVEL_BH_NW  = 4 AND RISK_LEVEL_ORG = 5 THEN 4.00
+
+      -- BH_NW = 5. Muy alto
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 1 THEN 7.00
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 2 THEN 6.00
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 3 THEN 5.00
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 4 THEN 4.00
+      WHEN RISK_LEVEL_BH_NW  = 5 AND RISK_LEVEL_ORG = 5 THEN 4.00
+
+      ELSE 0
+    END AS LTI_NW_STR
+
+  FROM TASAS
+),
+
+LINEAS AS (
+  SELECT 
+    *,
+    -- Resultado final de la decisión (rechazo o aceptación)
+    CASE 
+      WHEN FLG_REJ = 1 THEN 'APROVE'
+      WHEN FLG_ACCEP = 1 THEN 'APROVE'
+      ELSE 'DECLINE'
+    END AS FLG_FINAL,
+
+    -- Cálculo de LC_FINAL_NEWSTR
+    CASE 
+      WHEN Segmento IN ('TD Only', 'TD+OffUs&EdadLT45', 'TD+OffUs&EdadGE45') 
+      THEN LEAST(GREATEST(LC_NEW_STR, 5000), 75000)
+      WHEN Segmento = 'Puro' AND (ROUND((AVG_LINE_OFFUS*FACTOR_Puro)/500.0)*500)/ GREATEST(BR_ING_TOT, 2000) > FACTOR_LC_Puro
+        THEN GREATEST(LEAST(ROUND((FACTOR_LC_Puro * GREATEST(BR_ING_TOT, 2000)) / 500) * 500, LCMAX_Puro), 5000)
+      WHEN Segmento = 'Puro' THEN GREATEST(LEAST((ROUND((AVG_LINE_OFFUS*FACTOR_Puro)/500.0)*500), LCMAX_Puro), 5000)
+      ELSE 0
+    END AS LC_FINAL_NEWSTR
+
+  FROM (
+    SELECT 
+      *,
+      
+      -- Nueva línea de crédito basada en LTI
+      CASE 
+        WHEN EXP_TOTAL / GREATEST(BR_ING_TOT, 2000) <= LTI_NW_STR 
+        THEN LC_FACTOR
+        ELSE ROUND((LTI_DISP * GREATEST(BR_ING_TOT, 2000)) / 500.0) * 500
+      END AS LC_NEW_STR
+
+    FROM (
+      SELECT 
+        *,
+        -- Cálculo total de exposición (nueva y existente)
+        (LC_FACTOR + LC_ONUS_TOT) AS EXP_TOTAL,
+
+        -- Capacidad disponible de endeudamiento
+        GREATEST(
+          LTI_NW_STR-((LC_ONUS_TOT) / GREATEST(BR_ING_TOT, 2000)),
+          0
+        ) AS LTI_DISP
+
+      FROM (
+        SELECT 
+          *,
+          -- Línea de crédito ajustada por factor de onus
+          ROUND((LC_ONUS * FACTOR_LC_ONUS) / 500.0) * 500 AS LC_FACTOR
+
+        FROM MATRIZ_ASIGNACION_v2
+      )
+    )
+  )
+)
+
+SELECT *
+FROM LINEAS
+WHERE BR_FCH_APE >= '2026-03-25'
